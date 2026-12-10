@@ -14,6 +14,8 @@
 import os
 import random
 import logging
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -291,6 +293,286 @@ async def start_night(game: Game, context: ContextTypes.DEFAULT_TYPE):
             await safe_send(context, p.user_id, "💉 اختار شخص تحميه الليلة:", InlineKeyboardMarkup(kb))
         elif p.role == Role.DETECTIVE:
             others = [t for t in alive if t.user_id != p.user_id]
+            kb = [[InlineKeyboardButton(t.name, callback_data=f"dcheck:{game.chat_id}:{t.user_id}")] for t in others]
+            await safe_send(context, p.user_id, "🕵️ اختار شخص تفحصه الليلة:", InlineKeyboardMarkup(kb))
+
+    context.job_queue.run_once(
+        lambda ctx: resolve_night_job(ctx, game.chat_id), NIGHT_SECONDS, name=f"night-{game.chat_id}"
+    )
+
+
+async def safe_send(context, user_id, text, markup=None):
+    try:
+        await context.bot.send_message(user_id, text, reply_markup=markup)
+    except (Forbidden, BadRequest):
+        pass
+
+
+async def resolve_night_job(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    game = GAMES.get(chat_id)
+    if not game or game.phase != Phase.NIGHT:
+        return
+    await resolve_night(game, context)
+
+
+async def mafia_vote_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, chat_id, target_id = q.data.split(":")
+    chat_id, target_id = int(chat_id), int(target_id)
+    game = GAMES.get(chat_id)
+    if not game or game.phase != Phase.NIGHT:
+        await q.answer("ماكو ليلة شغالة هسه.")
+        return
+    user = game.players.get(q.from_user.id)
+    if not user or user.role != Role.MAFIA or not user.alive:
+        await q.answer("هذا مو إلك.")
+        return
+    game.mafia_votes[user.user_id] = target_id
+    target_name = game.players[target_id].name
+    await q.answer(f"صوّتت لقتل {target_name}")
+    await q.edit_message_text(f"🔪 صوّتك: {target_name}")
+
+
+async def doctor_save_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, chat_id, target_id = q.data.split(":")
+    chat_id, target_id = int(chat_id), int(target_id)
+    game = GAMES.get(chat_id)
+    if not game or game.phase != Phase.NIGHT:
+        await q.answer("ماكو ليلة شغالة هسه.")
+        return
+    user = game.players.get(q.from_user.id)
+    if not user or user.role != Role.DOCTOR or not user.alive:
+        await q.answer("هذا مو إلك.")
+        return
+    game.doctor_target = target_id
+    target_name = game.players[target_id].name
+    await q.answer(f"راح تحمي {target_name}")
+    await q.edit_message_text(f"💉 اخترت تحمي: {target_name}")
+
+
+async def detective_check_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, chat_id, target_id = q.data.split(":")
+    chat_id, target_id = int(chat_id), int(target_id)
+    game = GAMES.get(chat_id)
+    if not game or game.phase != Phase.NIGHT:
+        await q.answer("ماكو ليلة شغالة هسه.")
+        return
+    user = game.players.get(q.from_user.id)
+    if not user or user.role != Role.DETECTIVE or not user.alive:
+        await q.answer("هذا مو إلك.")
+        return
+    target = game.players[target_id]
+    is_mafia = target.role == Role.MAFIA
+    await q.answer()
+    result = "مافيا 🔪" if is_mafia else "مو مافيا ✅"
+    await q.edit_message_text(f"🕵️ نتيجة الفحص على {target.name}: {result}")
+
+
+async def resolve_night(game: Game, context: ContextTypes.DEFAULT_TYPE):
+    # حدد الضحية حسب أكثر صوت بين المافيا
+    kill_id = None
+    if game.mafia_votes:
+        tally = {}
+        for v in game.mafia_votes.values():
+            tally[v] = tally.get(v, 0) + 1
+        max_votes = max(tally.values())
+        top = [uid for uid, c in tally.items() if c == max_votes]
+        kill_id = random.choice(top)
+
+    saved = kill_id is not None and kill_id == game.doctor_target
+
+    if kill_id and not saved:
+        victim = game.players[kill_id]
+        victim.alive = False
+        msg = f"☀️ طلع الصبح... للأسف {mention(victim)} توفي الليلة. كان دوره: {victim.role.value}"
+    elif kill_id and saved:
+        msg = "☀️ طلع الصبح... حاولت المافيا تقتل حد بس الطبيب نجاه! ماكو ضحايا الليلة 🎉"
+    else:
+        msg = "☀️ طلع الصبح... ماصار قتل الليلة."
+
+    await context.bot.send_message(game.chat_id, msg, parse_mode=ParseMode.HTML)
+
+    if await check_win(game, context):
+        return
+
+    await start_day_vote(game, context)
+
+
+# -------------------------------------------------------------- النهار
+
+async def start_day_vote(game: Game, context: ContextTypes.DEFAULT_TYPE):
+    game.phase = Phase.DAY_VOTE
+    game.day_votes.clear()
+    alive = game.alive_players()
+
+    kb = [[InlineKeyboardButton(p.name, callback_data=f"dvote:{game.chat_id}:{p.user_id}")] for p in alive]
+    await context.bot.send_message(
+        game.chat_id,
+        f"🗳 وكت التصويت! عندكم {DAY_VOTE_SECONDS} ثانية تحددون منو يطلع من اللعبة.\n"
+        "ناقشوا، وبعدين اضغطوا على اسم الشخص اللي تشكون فيه.",
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
+
+    context.job_queue.run_once(
+        lambda ctx: resolve_day_job(ctx, game.chat_id), DAY_VOTE_SECONDS, name=f"day-{game.chat_id}"
+    )
+
+
+async def resolve_day_job(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    game = GAMES.get(chat_id)
+    if not game or game.phase != Phase.DAY_VOTE:
+        return
+    await resolve_day_vote(game, context)
+
+
+async def day_vote_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, chat_id, target_id = q.data.split(":")
+    chat_id, target_id = int(chat_id), int(target_id)
+    game = GAMES.get(chat_id)
+    if not game or game.phase != Phase.DAY_VOTE:
+        await q.answer("ماكو تصويت شغال هسه.")
+        return
+    voter = game.players.get(q.from_user.id)
+    if not voter or not voter.alive:
+        await q.answer("بس اللاعبين الأحياء يصوتون.")
+        return
+    game.day_votes[voter.user_id] = target_id
+    await q.answer(f"صوّتك راح لـ {game.players[target_id].name}")
+
+
+async def resolve_day_vote(game: Game, context: ContextTypes.DEFAULT_TYPE):
+    if not game.day_votes:
+        await context.bot.send_message(game.chat_id, "ماحد صوّت، ماكو طرد اليوم.")
+    else:
+        tally = {}
+        for v in game.day_votes.values():
+            tally[v] = tally.get(v, 0) + 1
+        max_votes = max(tally.values())
+        top = [uid for uid, c in tally.items() if c == max_votes]
+        if len(top) > 1:
+            await context.bot.send_message(game.chat_id, "تعادل بالأصوات، ماكو طرد اليوم.")
+        else:
+            victim = game.players[top[0]]
+            victim.alive = False
+            await context.bot.send_message(
+                game.chat_id,
+                f"👋 المجموعة قررت تطرد {mention(victim)}. كان دوره: <b>{victim.role.value}</b>",
+                parse_mode=ParseMode.HTML,
+            )
+
+    if await check_win(game, context):
+        return
+
+    await start_night(game, context)
+
+
+# -------------------------------------------------------------- الفوز
+
+async def check_win(game: Game, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    mafia_alive = len(game.alive_mafia())
+    town_alive = len(game.alive_town())
+
+    if mafia_alive == 0:
+        game.phase = Phase.ENDED
+        await announce_end(game, context, "🎉 القرويين فازوا! تم القضاء على كل المافيا.")
+        return True
+    if mafia_alive >= town_alive:
+        game.phase = Phase.ENDED
+        await announce_end(game, context, "🔪 المافيا فازت! صاروا أكثر أو يساوون باقي اللاعبين.")
+        return True
+    return False
+
+
+async def announce_end(game: Game, context: ContextTypes.DEFAULT_TYPE, headline: str):
+    lines = [headline, "", "الأدوار كانت:"]
+    for p in game.players.values():
+        status = "✅ حي" if p.alive else "💀 ميت"
+        lines.append(f"- {p.name}: {p.role.value} ({status})")
+    await context.bot.send_message(game.chat_id, "\n".join(lines))
+    GAMES.pop(game.chat_id, None)
+
+
+# ------------------------------------------------------- أوامر عربية نصية
+
+# كل كلمة أو جملة عربية ممكن يكتبها اللاعب تتحول لنفس وظيفة الأمر الإنكليزي
+ARABIC_COMMANDS = {
+    "لعبة جديدة": new_game,
+    "لعبه جديده": new_game,
+    "جديدة": new_game,
+    "دخول": join,
+    "انضمام": join,
+    "اريد ادخل": join,
+    "اللاعبين": players_list,
+    "اعرض اللاعبين": players_list,
+    "ابدا": start_game,
+    "ابدأ": start_game,
+    "ابدأ اللعبة": start_game,
+    "ابدا اللعبه": start_game,
+    "انهاء": end_game,
+    "إنهاء": end_game,
+    "انهاء اللعبة": end_game,
+    "إنهاء اللعبة": end_game,
+    "ايقاف": end_game,
+}
+
+
+async def arabic_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+    text = update.message.text.strip()
+
+    # يدعم "مافيا 3" لتحديد عدد المافيا بالعربي
+    if text.startswith("مافيا"):
+        parts = text.split()
+        context.args = parts[1:] if len(parts) > 1 else []
+        await set_mafia(update, context)
+        return
+
+    handler = ARABIC_COMMANDS.get(text)
+    if handler:
+        await handler(update, context)
+
+
+# --------------------------------------------- خادم صغير (مطلوب من Render)
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Mafia bot is running")
+
+    def log_message(self, format, *args):
+        pass  # يسكت لوگات الهيلث تشيك
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    server.serve_forever()
+
+
+# --------------------------------------------------------------- تشغيل
+
+def main():
+    token = os.environ.get("BOT_TOKEN")
+    if not token:
+        raise SystemExit("حط متغير البيئة BOT_TOKEN بالتوكن اللي أعطاك ياه BotFather")
+
+    app = Application.builder().token(token).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("newgame", new_game))
+    app.add_handler(CommandHandler("join", join))
+    app.add_handler(CommandHandler("players", players_list))
+    app.add_handler(CommandHandler("setmafia", set_mafia))
+    app.add_handler(CommandHandler("startgame", start_game))
+    app.add_handler(CommandHandler("endgame", end_game))
+
+    app.add_handler(CallbackQueryHandler(mafia_vote_cb, pattern=r"^mvote:"))
+    app.add_handler(CallbackQueryHandler(doctor_save_cb, pattern=r".user_id]
             kb = [[InlineKeyboardButton(t.name, callback_data=f"dcheck:{game.chat_id}:{t.user_id}")] for t in others]
             await safe_send(context, p.user_id, "🕵️ اختار شخص تفحصه الليلة:", InlineKeyboardMarkup(kb))
 
